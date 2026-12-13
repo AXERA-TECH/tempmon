@@ -40,6 +40,7 @@ DEFAULT_LLAMA_PORT_MAX = 18089
 cache = {}
 cache_lock = threading.Lock()
 conf = {"boards": []}
+conf_lock = threading.Lock()
 registrations = {}
 registration_lock = threading.Lock()
 llama_runtime = {}
@@ -108,10 +109,14 @@ def board_llama_ports(board):
 def load_conf():
     global conf
     try:
-        with open(CONF) as f:
-            conf = json.load(f)
-        if not isinstance(conf.get("boards"), list):
-            conf["boards"] = []
+        with open(CONF, encoding="utf-8") as f:
+            loaded = json.load(f)
+        if not isinstance(loaded, dict):
+            loaded = {}
+        if not isinstance(loaded.get("boards"), list):
+            loaded["boards"] = []
+        with conf_lock:
+            conf = loaded
     except Exception as e:
         print("load conf error:", e)
 
@@ -182,7 +187,8 @@ def configured_report_token():
     token = os.environ.get("TEMPMON_REPORT_TOKEN", "")
     if token:
         return token
-    path = str(conf.get("report_token_file", "") or "")
+    with conf_lock:
+        path = str(conf.get("report_token_file", "") or "")
     if not path:
         path = DEFAULT_REPORT_TOKEN_FILE
     try:
@@ -215,7 +221,8 @@ def register_board(name, port, client_ip):
     if not 1 <= port <= 65535:
         raise ValueError("invalid agent port")
 
-    known = {board_name(board) for board in conf.get("boards", [])}
+    with conf_lock:
+        known = {board_name(board) for board in conf.get("boards", [])}
     if name not in known:
         raise LookupError("unknown board")
 
@@ -293,7 +300,13 @@ def fetch_board(b):
             headers["Authorization"] = "Bearer " + token
         req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=AGENT_TIMEOUT) as r:
-            data = json.loads(r.read().decode())
+            try:
+                raw = r.read(1024 * 1024 + 1)
+            except TypeError:
+                raw = r.read()
+            if len(raw) > 1024 * 1024:
+                raise ValueError("response too large")
+            data = json.loads(raw.decode("utf-8"))
         return {"ip": ip, "port": port, "ok": True, "age_ms": 0,
                 "received_at": time.time(), "data": data,
                 "fetch_ms": int((time.time() - t0) * 1000)}
@@ -387,7 +400,7 @@ def probe_llama_port(ip, port):
     return result
 
 
-def scan_board_llama(board, runtime):
+def scan_board_llama(board, runtime, executor=None):
     ip = str(board.get("ip", ""))
     ports = board_llama_ports(board)
     now = time.time()
@@ -403,10 +416,15 @@ def scan_board_llama(board, runtime):
     scan_ports = ports if full_due else known
     probes = []
     if scan_ports:
-        with ThreadPoolExecutor(max_workers=min(16, len(scan_ports))) as executor:
+        if executor is not None:
             futures = {executor.submit(probe_llama_port, ip, port): port for port in sorted(scan_ports)}
             for future in as_completed(futures):
                 probes.append(future.result())
+        else:
+            with ThreadPoolExecutor(max_workers=min(16, len(scan_ports))) as local_executor:
+                futures = {local_executor.submit(probe_llama_port, ip, port): port for port in sorted(scan_ports)}
+                for future in as_completed(futures):
+                    probes.append(future.result())
     probes.sort(key=lambda item: item["port"])
     servers = [item for item in probes if item.get("is_llama")]
     runtime["known_ports"] = [item["port"] for item in servers]
@@ -420,7 +438,7 @@ def scan_board_llama(board, runtime):
             "next_full_scan_at": runtime.get("next_full_scan")}
 
 
-def poll_one_board(board):
+def poll_one_board(board, probe_executor=None):
     name = board_name(board)
     with cache_lock:
         runtime = llama_runtime.setdefault(name, {})
@@ -428,7 +446,7 @@ def poll_one_board(board):
     result["name"] = name
     if isinstance(board.get("registration"), dict):
         result["registration"] = dict(board["registration"])
-    result["llama"] = scan_board_llama(board, runtime)
+    result["llama"] = scan_board_llama(board, runtime, executor=probe_executor)
     result["stale"] = False
     result["last_success_at"] = result.get("received_at") if result.get("ok") else None
     result["agent"] = {
@@ -517,16 +535,14 @@ def make_history_sample(result):
             if temperature is not None:
                 temperatures.append(temperature)
 
+    total_kb = finite_or_none(memory.get("total_kb"))
+    avail_kb = finite_or_none(memory.get("avail_kb"))
     return {
         "t": round(time.time(), 3),
         "agent_online": bool(result.get("ok")) if isinstance(result, dict) else False,
         "cmm_used_kb": finite_or_none(cmm.get("used_kb")),
-        "os_used_kb": finite_or_none(
-            memory.get("total_kb") - memory.get("avail_kb")
-            if finite_or_none(memory.get("total_kb")) is not None and finite_or_none(memory.get("avail_kb")) is not None
-            else None
-        ),
-        "os_available_kb": finite_or_none(memory.get("avail_kb")),
+        "os_used_kb": (total_kb - avail_kb) if (total_kb is not None and avail_kb is not None) else None,
+        "os_available_kb": avail_kb,
         "npu_temp_max_c": max(temperatures) if temperatures else None,
         "npu_util_avg": finite_or_none(npu.get("util_avg")),
         "ddr_bw_gbps": finite_or_none(ddr.get("used_bw_gbps")),
@@ -545,23 +561,35 @@ def record_history(name, result, limit=HISTORY_LENGTH):
         del values[:len(values) - limit]
 
 
-def poller():
-    while True:
-        cycle_started = time.monotonic()
-        load_conf()
-        load_registrations()
-        boards = [effective_board(board) for board in conf.get("boards", [])]
-        valid_names = set(board_name(board) for board in boards)
-        with cache_lock:
-            for stale in set(llama_runtime) - valid_names:
-                llama_runtime.pop(stale, None)
-            for stale in set(board_history) - valid_names:
-                board_history.pop(stale, None)
+def evict_stale_boards(valid_names):
+    for stale in set(cache) - valid_names:
+        cache.pop(stale, None)
+    for stale in set(llama_runtime) - valid_names:
+        llama_runtime.pop(stale, None)
+    for stale in set(board_history) - valid_names:
+        board_history.pop(stale, None)
 
-        snapshot = {}
-        if boards:
-            with ThreadPoolExecutor(max_workers=min(16, len(boards))) as executor:
-                futures = [executor.submit(poll_one_board, board) for board in boards]
+
+def poller():
+    with ThreadPoolExecutor(max_workers=16) as board_executor, \
+         ThreadPoolExecutor(max_workers=32) as probe_executor:
+        while True:
+            cycle_started = time.monotonic()
+            load_conf()
+            load_registrations()
+            with conf_lock:
+                configured_boards = list(conf.get("boards", []))
+            boards = [effective_board(board) for board in configured_boards]
+            valid_names = set(board_name(board) for board in boards)
+            with cache_lock:
+                evict_stale_boards(valid_names)
+
+            snapshot = {}
+            if boards:
+                futures = [
+                    board_executor.submit(poll_one_board, board, probe_executor)
+                    for board in boards
+                ]
                 for future in as_completed(futures):
                     try:
                         name, result = future.result()
@@ -569,31 +597,31 @@ def poller():
                     except Exception as exc:
                         print("poll board error:", exc)
 
-        with cache_lock:
-            for configured_board in boards:
-                board = effective_board(configured_board)
-                name = board_name(board)
-                if name in snapshot:
-                    result = preserve_recent_good_data(
-                        snapshot[name],
-                        cache.get(name),
-                        now=time.time(),
-                    )
-                    cache[name] = result
-                    record_history(name, result)
-                elif name not in cache:
-                    inference_ports = board_llama_ports(board)
-                    cache[name] = {"name": name, "ip": str(board.get("ip", "")),
-                                   "port": board_agent_port(board), "ok": False,
-                                   "age_ms": 0, "received_at": time.time(), "data": None,
-                                   "error": "poll failed",
-                                   "agent": {"online": False, "ip": str(board.get("ip", "")),
-                                             "port": board_agent_port(board)},
-                                   "inference": {"port_range": [min(inference_ports), max(inference_ports)] if inference_ports else [],
-                                                 "ports": sorted(inference_ports),
-                                                 "online_count": 0, "servers": []}}
-        elapsed = time.monotonic() - cycle_started
-        time.sleep(max(0.05, POLL_INTERVAL - elapsed))
+            with cache_lock:
+                for configured_board in boards:
+                    board = effective_board(configured_board)
+                    name = board_name(board)
+                    if name in snapshot:
+                        result = preserve_recent_good_data(
+                            snapshot[name],
+                            cache.get(name),
+                            now=time.time(),
+                        )
+                        cache[name] = result
+                        record_history(name, result)
+                    elif name not in cache:
+                        inference_ports = board_llama_ports(board)
+                        cache[name] = {"name": name, "ip": str(board.get("ip", "")),
+                                       "port": board_agent_port(board), "ok": False,
+                                       "age_ms": 0, "received_at": time.time(), "data": None,
+                                       "error": "poll failed",
+                                       "agent": {"online": False, "ip": str(board.get("ip", "")),
+                                                 "port": board_agent_port(board)},
+                                       "inference": {"port_range": [min(inference_ports), max(inference_ports)] if inference_ports else [],
+                                                     "ports": sorted(inference_ports),
+                                                     "online_count": 0, "servers": []}}
+            elapsed = time.monotonic() - cycle_started
+            time.sleep(max(0.05, POLL_INTERVAL - elapsed))
 
 def get_snapshot(include_history=False, history_limit=HISTORY_LENGTH):
     with cache_lock:
@@ -656,9 +684,10 @@ h1{font-size:18px;margin:0 0 4px}#ts{color:#8b949e;font-size:11px;margin-bottom:
 </style></head><body>
 <h1>AX8860 Boards Monitor</h1><div id=ts></div><div id=boards>loading...</div>
 <script>
-function bar(p){return '<div class=bar><div class=fill style="width:'+p+'%"></div></div>'}
-function card(t,v,sub,cls){return '<div class=card><div class=t>'+t+'</div><div class="v '+(cls||'')+'">'+v+'</div>'+(sub?'<div class=dim>'+sub+'</div>':'')+'</div>'}
-function fmtG(k){return (k/1024/1024).toFixed(1)+' GB'}
+function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;')}
+function bar(p){var w=Math.max(0,Math.min(100,Number(p)||0));return '<div class=bar><div class=fill style="width:'+w+'%"></div></div>'}
+function card(t,v,sub,cls){return '<div class=card><div class=t>'+esc(t)+'</div><div class="v '+(cls||'')+'">'+v+'</div>'+(sub?'<div class=dim>'+sub+'</div>':'')+'</div>'}
+function fmtG(k){return ((Number(k)||0)/1024/1024).toFixed(1)+' GB'}
 var updating=false,lastGoodAt=null,networkError='';
 async function upd(){
  if(updating)return;updating=true;
@@ -666,6 +695,7 @@ async function upd(){
  var timer=setTimeout(function(){controller.abort()},8000);
  try{
   var response=await fetch('/api/all',{cache:'no-store',signal:controller.signal});
+  if(!response.ok)throw new Error('HTTP '+response.status);
   var d=await response.json();lastGoodAt=new Date();networkError='';
  document.getElementById('ts').textContent='updated: '+new Date().toLocaleTimeString();
  var h='';
@@ -673,50 +703,55 @@ async function upd(){
   var agent=b.agent||{};
   var stale=Boolean(b.stale&&b.data);
   var dot=agent.state==='online'?'<span class="dot on"></span>':(stale?'<span class="dot warn"></span>':'<span class="dot"></span>');
-  var head='<div class=bh>'+dot+'<span class=n>'+b.name+'</span><span class=ip>'+b.ip+'</span></div>';
+  var head='<div class=bh>'+dot+'<span class=n>'+esc(b.name)+'</span><span class=ip>'+esc(b.ip)+'</span></div>';
   var inf=b.inference||{online_count:0,servers:[],port_range:[18080,18089]};
   var reg=b.registration;
   var agentState;
   if(agent.state==='online'){agentState='<span class="state ok">Board Agent Online</span>'}
   else if(stale){agentState='<span class="state busy">Board Agent Stale · data '+((b.data_age_ms||0)/1000).toFixed(1)+'s</span>'}
   else{agentState='<span class="state bad">Board Agent Offline</span>'}
-  if(reg){agentState+='<span class="state">Report '+reg.ip+':'+reg.port+'</span>'}
+  if(reg){agentState+='<span class="state">Report '+esc(reg.ip)+':'+esc(reg.port)+'</span>'}
   var inferState;
   if(inf.online_count===0){inferState='<span class="state bad">Inference Offline</span>'}
   else if(inf.servers.some(function(x){return x.state==='generating'})){inferState='<span class="state busy">Inference Generating</span>'}
   else if(inf.servers.some(function(x){return x.state==='ready'})){inferState='<span class="state ok">Inference Ready</span>'}
-  else{inferState='<span class="state busy">Inference '+inf.servers[0].state+'</span>'}
-  var states='<div class=states>'+agentState+inferState+'<span class=state>'+inf.port_range[0]+'-'+inf.port_range[1]+' · '+inf.online_count+' online</span></div>';
+  else{inferState='<span class="state busy">Inference '+esc(inf.servers[0]&&inf.servers[0].state||'unknown')+'</span>'}
+  var pr=inf.port_range&&inf.port_range.length>=2?(esc(inf.port_range[0])+'-'+esc(inf.port_range[1])):'--';
+  var states='<div class=states>'+agentState+inferState+'<span class=state>'+pr+' · '+esc(inf.online_count)+' online</span></div>';
   var services='<div class=services>'+inf.servers.map(function(s){
     var detail=s.service==='image-generation'
       ?'image generation service'
-      :(s.slot_state||'slot unknown')+' · '+((s.context_used||0).toLocaleString())+' / '+((s.context_total||0).toLocaleString())+' ctx';
-    return '<div class=svc><div class=p>:'+s.port+' · '+s.state+'</div><div class=m>'+((s.model||'model unknown').replace(/&/g,'&amp;').replace(/</g,'&lt;'))+'</div><div class=s>'+detail+'</div></div>';
+      :esc(s.slot_state||'slot unknown')+' · '+((s.context_used||0).toLocaleString())+' / '+((s.context_total||0).toLocaleString())+' ctx';
+    return '<div class=svc><div class=p>:'+esc(s.port)+' · '+esc(s.state)+'</div><div class=m>'+esc(s.model||'model unknown')+'</div><div class=s>'+detail+'</div></div>';
   }).join('')+'</div>';
-  if(!b.data){h+='<div class=board>'+head+states+services+'<div class=off>agent offline / no device data'+(b.error?' ('+b.error+')':'')+'</div></div>';return}
+  if(!b.data){h+='<div class=board>'+head+states+services+'<div class=off>agent offline / no device data'+(b.error?' ('+esc(b.error)+')':'')+'</div></div>';return}
   var D=b.data;
-  var used=D.mem.total_kb-D.mem.avail_kb;
-  var mpct=Math.min(100,used/D.mem.total_kb*100);
-  var cmin=Math.min.apply(null,D.cpu_freqs),cmax=Math.max.apply(null,D.cpu_freqs);
-  var cf=(cmin==cmax)?(cmin/1000).toFixed(2)+' GHz':(cmin/1000).toFixed(2)+'~'+(cmax/1000).toFixed(2)+' GHz';
+  var totalKb=D.mem&&D.mem.total_kb?D.mem.total_kb:0;
+  var used=totalKb?Math.max(0,totalKb-D.mem.avail_kb):0;
+  var mpct=totalKb?Math.min(100,used/totalKb*100):0;
+  var cf='--';
+  if(D.cpu_freqs&&D.cpu_freqs.length){
+    var cmin=Math.min.apply(null,D.cpu_freqs),cmax=Math.max.apply(null,D.cpu_freqs);
+    cf=(cmin==cmax)?(cmin/1000).toFixed(2)+' GHz':(cmin/1000).toFixed(2)+'~'+(cmax/1000).toFixed(2)+' GHz';
+  }
   var g='<div class=grid>';
   g+=card('CPU Load (1/5/15)', D.load['1'].toFixed(2)+' / '+D.load['5'].toFixed(2)+' / '+D.load['15'].toFixed(2), '');
-  g+=card('CPU', D.cpu_cores+' cores', cf);
-  g+=card('Memory', fmtG(used)+' / '+fmtG(D.mem.total_kb), bar(mpct));
+  g+=card('CPU', esc(D.cpu_cores)+' cores', esc(cf));
+  g+=card('Memory', fmtG(used)+' / '+fmtG(totalKb), bar(mpct));
   if(D.npu&&D.npu.util_avg!==undefined){
     var nu=D.npu.util_avg;
     var nucls=nu==null?'':(nu>=90?'hot':(nu>=70?'warn':''));
     g+=card('NPU Utilization', nu==null?'--':nu.toFixed(1)+'%',
-      D.npu.tdp_freq_mhz+' MHz TDP · '+D.npu.clock_mhz.join(' / ')+' MHz clocks', nucls);
+      esc(D.npu.tdp_freq_mhz)+' MHz TDP · '+esc((D.npu.clock_mhz||[]).join(' / '))+' MHz clocks', nucls);
   }
   if(D.ddr&&D.ddr.used_bw_gbps!=null){
-    var dbw=D.ddr.used_bw_gbps;
-    g+=card('DDR Bandwidth', dbw==null?'--':dbw.toFixed(2)+' GB/s', 'All DDR USED BW', '');
+    var dbw=Number(D.ddr.used_bw_gbps);
+    g+=card('DDR Bandwidth', isFinite(dbw)?dbw.toFixed(2)+' GB/s':'--', 'All DDR USED BW', '');
   }
   if(D.cmm&&D.cmm.total_kb>0){
     var cpct=Math.min(100,D.cmm.used_kb/D.cmm.total_kb*100);
     var ccls=cpct>=60?'hot':(cpct>=30?'warn':'');
-    g+=card('CMM (NPU mem)', fmtG(D.cmm.used_kb)+' / '+fmtG(D.cmm.total_kb), bar(cpct)+cpct.toFixed(1)+'%');
+    g+=card('CMM (NPU mem)', fmtG(D.cmm.used_kb)+' / '+fmtG(D.cmm.total_kb), bar(cpct)+cpct.toFixed(1)+'%', ccls);
   }
   if(D.net&&D.net.rx_mbps!==undefined){
     var rx=D.net.rx_mbps, tx=D.net.tx_mbps;
@@ -728,9 +763,9 @@ async function upd(){
   if(D.disks)D.disks.forEach(function(dk){
     var pct=dk.total_kb?Math.min(100,dk.used_kb/dk.total_kb*100):0;
     var cls=pct>=85?'hot':(pct>=70?'warn':'');
-    g+=card('Disk '+dk.mount, fmtG(dk.used_kb)+' / '+fmtG(dk.total_kb), bar(pct)+pct.toFixed(1)+'% · free '+fmtG(dk.avail_kb));
+    g+=card('Disk '+dk.mount, fmtG(dk.used_kb)+' / '+fmtG(dk.total_kb), bar(pct)+pct.toFixed(1)+'% · free '+fmtG(dk.avail_kb), cls);
   });
-  D.zones.forEach(z=>{var cls=z.c>=70?'hot':(z.c>=55?'warn':'');g+=card(z.type,z.c.toFixed(1)+' &deg;C',bar(Math.min(100,z.c)),cls)});
+  (D.zones||[]).forEach(z=>{var cls=z.c>=70?'hot':(z.c>=55?'warn':'');g+=card(z.type,z.c.toFixed(1)+' &deg;C',bar(Math.min(100,z.c)),cls)});
   g+='</div>';
   h+='<div class=board>'+head+states+services+g+'</div>';
  });
@@ -744,7 +779,13 @@ async function upd(){
 upd();setInterval(upd,1000);
 </script></body></html>"""
 
+class MonitorHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
 class H(BaseHTTPRequestHandler):
+    timeout = 5.0
     def _send(self, code, ctype, body):
         body = body.encode() if isinstance(body, str) else body
         encoding = ""
@@ -849,7 +890,9 @@ class H(BaseHTTPRequestHandler):
                 "boards": get_snapshot(include_history=True, history_limit=limit),
             }))
         elif self.path.startswith("/api/boards"):
-            self._send(200, "application/json", json.dumps(conf))
+            with conf_lock:
+                snapshot_conf = dict(conf)
+            self._send(200, "application/json", json.dumps(snapshot_conf))
         elif path == "/health":
             self._send(200, "application/json", json.dumps({"status": "ok"}))
         else:
@@ -861,6 +904,8 @@ class H(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     load_conf()
     threading.Thread(target=poller, daemon=True).start()
-    srv = ThreadingHTTPServer(("0.0.0.0", PORT), H)
-    print("monitor listening on :%d (%d boards)" % (PORT, len(conf.get("boards", []))))
+    srv = MonitorHTTPServer(("0.0.0.0", PORT), H)
+    with conf_lock:
+        board_count = len(conf.get("boards", []))
+    print("monitor listening on :%d (%d boards)" % (PORT, board_count))
     srv.serve_forever()

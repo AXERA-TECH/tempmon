@@ -142,7 +142,7 @@ docs/USER_GUIDE.md
 |---|---|---|
 | NPU 温度 | `/sys/class/thermal/thermal_zone*/temp` | `zones[].c` |
 | NPU 利用率 | `/proc/ax_proc/npu/top` | `npu.util_avg` |
-| CPU | `/proc/stat`、`/proc/cpuinfo` | `cpu_percent`、`cpu_freqs` |
+| CPU | `/proc/loadavg`、`/sys/devices/system/cpu/.../scaling_cur_freq` | `load`、`cpu_cores`、`cpu_freqs` |
 | OS / CMM | `/proc/meminfo`、`/proc/ax_proc/mem_cmm_info` | `mem`、`cmm` |
 | DDR 带宽 | `/proc/ax_proc/bw/bw` | `ddr.used_bw_gbps` |
 | 网络速率 | `/sys/class/net/end0/statistics` | `net.rx_mbps`、`net.tx_mbps` |

@@ -13,9 +13,12 @@ if [[ ! -x "$CC_BIN" ]]; then
   echo "Downloading Arm GNU Toolchain 13.3.rel1..." >&2
   mkdir -p "$TOOLCHAIN_DIR"
   archive="$(mktemp "${RUNNER_TEMP:-/tmp}/arm-gnu-toolchain.XXXXXX.tar.xz")"
+  trap 'rm -f "${archive:-}"' EXIT
   curl -fL --retry 5 --retry-delay 2 --connect-timeout 30 \
     -o "$archive" "$TOOLCHAIN_URL"
   tar -xJf "$archive" -C "$TOOLCHAIN_DIR" --strip-components=1
+  rm -f "$archive"
+  archive=""
 fi
 
 OUT_DIR="dist/tempmon-${VERSION}-linux-aarch64"

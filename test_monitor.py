@@ -136,6 +136,49 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(sample["inference_processing"], 1)
         self.assertEqual(sample["llama_rss_kb"], 1024.0)
 
+    def test_history_sample_handles_string_memory_values(self):
+        result = {
+            "ok": True,
+            "data": {"mem": {"total_kb": "2048", "avail_kb": "512"}},
+            "inference": {},
+        }
+        sample = monitor.make_history_sample(result)
+        self.assertEqual(sample["os_used_kb"], 1536.0)
+        self.assertEqual(sample["os_available_kb"], 512.0)
+
+    def test_evict_stale_boards_clears_cache_runtime_and_history(self):
+        old_cache = monitor.cache
+        old_runtime = monitor.llama_runtime
+        old_history = monitor.board_history
+        try:
+            monitor.cache = {"keep": {"name": "keep"}, "gone": {"name": "gone"}}
+            monitor.llama_runtime = {"keep": {}, "gone": {}}
+            monitor.board_history = {"keep": [], "gone": []}
+            monitor.evict_stale_boards({"keep"})
+            self.assertEqual(set(monitor.cache), {"keep"})
+            self.assertEqual(set(monitor.llama_runtime), {"keep"})
+            self.assertEqual(set(monitor.board_history), {"keep"})
+        finally:
+            monitor.cache = old_cache
+            monitor.llama_runtime = old_runtime
+            monitor.board_history = old_history
+
+    def test_fetch_board_rejects_oversized_response(self):
+        class HugeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, size=-1):
+                return b"x" * (1024 * 1024 + 1 if size < 0 else size)
+
+        with mock.patch.object(monitor.urllib.request, "urlopen", return_value=HugeResponse()):
+            result = monitor.fetch_board({"ip": "192.0.2.2", "port": 8080})
+        self.assertFalse(result["ok"])
+        self.assertIn("response too large", result["error"])
+
     def test_offline_board_preserves_missing_values_instead_of_inventing_zero(self):
         sample = monitor.make_history_sample({"ok": False, "data": None, "inference": {}})
         self.assertFalse(sample["agent_online"])
@@ -254,6 +297,11 @@ class StaleDataTests(unittest.TestCase):
         self.assertIn("NPU Utilization", monitor.HTML)
         self.assertIn("AbortController", monitor.HTML)
         self.assertIn("controller.abort()},8000", monitor.HTML)
+        self.assertIn("function esc(s)", monitor.HTML)
+        self.assertIn("bar(cpct)+cpct.toFixed(1)+'%', ccls", monitor.HTML)
+        self.assertIn("free '+fmtG(dk.avail_kb), cls", monitor.HTML)
+        self.assertTrue(monitor.MonitorHTTPServer.daemon_threads)
+        self.assertGreater(monitor.H.timeout, 0)
 
     def test_web_page_script_is_valid_javascript(self):
         node = shutil.which("node")

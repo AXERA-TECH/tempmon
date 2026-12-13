@@ -15,10 +15,12 @@
 #include <stdarg.h>
 #include <strings.h>
 #include <time.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/time.h>
 #include <sys/statvfs.h>
+#include <sys/wait.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <poll.h>
@@ -28,7 +30,7 @@
 #define PORT_DEFAULT 8080
 #define MAX_ZONES 16
 #define MAX_BUF 32768
-#define AGENT_VERSION "2.3.0"
+#define AGENT_VERSION "2.3.1"
 #define LLAMA_PORT_MIN 18080
 #define LLAMA_PORT_MAX 18089
 
@@ -69,6 +71,17 @@ static long read_long_file(const char *path) {
     if (n <= 0) return 0;
     buf[n] = 0;
     return strtol(buf, NULL, 10);
+}
+
+static unsigned long long read_ull_file(const char *path) {
+    char buf[64];
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = 0;
+    return strtoull(buf, NULL, 10);
 }
 
 static void read_str_file(const char *path, char *out, size_t n) {
@@ -196,8 +209,23 @@ static double get_ddr_bw_gbps(void) {
 static void ensure_ddr_monitor(void) {
     if (access("/proc/ax_proc/bw/bw", R_OK) == 0) return;
     if (access("/soc/ko/ax_perf_monitor.ko", R_OK) != 0) return;
-    int rc = system("insmod /soc/ko/ax_perf_monitor.ko >/dev/null 2>&1");
-    (void)rc;
+    pid_t pid = fork();
+    if (pid < 0) return;
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        char *const argv[] = {"insmod", "/soc/ko/ax_perf_monitor.ko", NULL};
+        execv("/sbin/insmod", argv);
+        execv("/usr/sbin/insmod", argv);
+        execvp("insmod", argv);
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
 }
 
 static int get_llama_processes(char *js, size_t cap, long *rss_total_kb) {
@@ -254,9 +282,9 @@ static int get_llama_listen_ports(char *js, size_t cap) {
         if (!f) continue;
         char line[512];
         while (fgets(line, sizeof(line), f)) {
-            unsigned long local_addr, local_port, remote_addr, remote_port, state;
-            if (sscanf(line, "%*u: %lx:%lx %lx:%lx %lx",
-                       &local_addr, &local_port, &remote_addr, &remote_port, &state) != 5) continue;
+            unsigned long local_port, state;
+            if (sscanf(line, "%*u: %*32[0-9A-Fa-f]:%lx %*32[0-9A-Fa-f]:%*x %lx",
+                       &local_port, &state) != 2) continue;
             if (state != 10) continue;               /* TCP_LISTEN */
             if (local_port < LLAMA_PORT_MIN || local_port > LLAMA_PORT_MAX) continue;
 
@@ -280,13 +308,14 @@ static void json_append(char **p, size_t *left, const char *fmt, ...)
     __attribute__((format(printf, 3, 4)));
 
 static void json_append(char **p, size_t *left, const char *fmt, ...) {
+    if (*left <= 1) return;
     va_list ap;
     va_start(ap, fmt);
     int n = vsnprintf(*p, *left, fmt, ap);
     va_end(ap);
     if (n < 0) return;
     if ((size_t)n >= *left) n = (int)(*left - 1);
-    *p += n; *left -= n;
+    *p += n; *left -= (size_t)n;
 }
 
 static void json_append_string(char **p, size_t *left, const char *value) {
@@ -352,6 +381,8 @@ static int report_once(void) {
     if (host_len == 0 || host_len >= sizeof(host)) return -1;
     memcpy(host, p, host_len);
     host[host_len] = 0;
+    if (strpbrk(host, "\r\n ") || strpbrk(path, "\r\n ") || strpbrk(report_token, "\r\n"))
+        return -1;
 
     struct addrinfo hints, *result = NULL;
     memset(&hints, 0, sizeof(hints));
@@ -476,12 +507,13 @@ static int is_ignored_fs(const char *t) {
 static int get_disks(char *js, size_t cap) {
     FILE *f = fopen("/proc/mounts", "r");
     if (!f) { snprintf(js, cap, "[]"); return 0; }
-    char dev[256], mnt[256], type[64];
+    char line[1024], dev[256], mnt[256], type[64];
     char seen[32][256];
     int nseen = 0, count = 0;
     char *p = js; size_t left = cap;
     json_append(&p, &left, "[");
-    while (fscanf(f, "%255s %255s %63s %*s %*s %*s", dev, mnt, type) == 3) {
+    while (fgets(line, sizeof(line), f)) {
+        if (sscanf(line, "%255s %255s %63s", dev, mnt, type) != 3) continue;
         if (is_ignored_fs(type)) continue;
         int dup = 0;
         for (int i = 0; i < nseen; i++) if (strcmp(seen[i], dev) == 0) { dup = 1; break; }
@@ -498,9 +530,12 @@ static int get_disks(char *js, size_t cap) {
         unsigned long long avail = (unsigned long long)st.f_bavail * st.f_frsize / 1024;
         if (total == 0) continue;
         unsigned long long used = (total > avail) ? total - avail : 0;
-        json_append(&p, &left,
-                    "%s{\"mount\":\"%s\",\"fs\":\"%s\",\"total_kb\":%llu,\"used_kb\":%llu,\"avail_kb\":%llu}",
-                    count ? "," : "", mnt, type, total, used, avail);
+        json_append(&p, &left, "%s{\"mount\":", count ? "," : "");
+        json_append_string(&p, &left, mnt);
+        json_append(&p, &left, ",\"fs\":");
+        json_append_string(&p, &left, type);
+        json_append(&p, &left, ",\"total_kb\":%llu,\"used_kb\":%llu,\"avail_kb\":%llu}",
+                    total, used, avail);
         count++;
     }
     fclose(f);
@@ -522,19 +557,41 @@ static void build_json(char *buf, size_t cap) {
     double ddr_bw_gbps;
     int nnpu, llama_procs, llama_ports;
     char bsp_version[128], chip_type[128];
-    /* 网络速率：读 end0 累计字节数，跟上一次采样做差 */
-    static long prev_rx = 0, prev_tx = 0;
-    static time_t prev_t = 0;
-    long rx_bytes = read_long_file("/sys/class/net/end0/statistics/rx_bytes");
-    long tx_bytes = read_long_file("/sys/class/net/end0/statistics/tx_bytes");
-    time_t now = time(NULL);
-    double rx_mbps = 0, tx_mbps = 0;
-    if (prev_t > 0 && now > prev_t && rx_bytes >= prev_rx && tx_bytes >= prev_tx) {
-        double dt = (double)(now - prev_t);
-        rx_mbps = (rx_bytes - prev_rx) * 8.0 / dt / 1e6;
-        tx_mbps = (tx_bytes - prev_tx) * 8.0 / dt / 1e6;
+    /* 网络速率：读 end0 累计字节数，使用单调时钟做差（避免 NTP 跳变与同秒轮询归零） */
+    static unsigned long long prev_rx = 0, prev_tx = 0;
+    static double prev_mono = 0.0;
+    static double last_rx_mbps = 0.0, last_tx_mbps = 0.0;
+    unsigned long long rx_bytes = read_ull_file("/sys/class/net/end0/statistics/rx_bytes");
+    unsigned long long tx_bytes = read_ull_file("/sys/class/net/end0/statistics/tx_bytes");
+    struct timespec ts;
+    double now_mono = 0.0;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        now_mono = (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
     }
-    prev_rx = rx_bytes; prev_tx = tx_bytes; prev_t = now;
+    double rx_mbps = last_rx_mbps, tx_mbps = last_tx_mbps;
+    if (prev_mono > 0.0 && now_mono > prev_mono) {
+        double dt = now_mono - prev_mono;
+        if (dt >= 0.05) {
+            if (rx_bytes >= prev_rx && tx_bytes >= prev_tx) {
+                rx_mbps = (double)(rx_bytes - prev_rx) * 8.0 / dt / 1e6;
+                tx_mbps = (double)(tx_bytes - prev_tx) * 8.0 / dt / 1e6;
+            } else {
+                rx_mbps = 0.0;
+                tx_mbps = 0.0;
+            }
+            last_rx_mbps = rx_mbps;
+            last_tx_mbps = tx_mbps;
+            prev_rx = rx_bytes;
+            prev_tx = tx_bytes;
+            prev_mono = now_mono;
+        }
+    } else {
+        prev_rx = rx_bytes;
+        prev_tx = tx_bytes;
+        prev_mono = now_mono;
+        rx_mbps = 0.0;
+        tx_mbps = 0.0;
+    }
     get_load(&l1, &l5, &l15);
     get_mem(&total_kb, &avail_kb);
     get_cmm(&cmm_total_kb, &cmm_used_kb);
@@ -563,7 +620,7 @@ static void build_json(char *buf, size_t cap) {
         json_append(&p, &left, ",\"ddr\":{\"used_bw_gbps\":%.3f}", ddr_bw_gbps);
     else
         json_append(&p, &left, ",\"ddr\":{\"used_bw_gbps\":null}");
-    json_append(&p, &left, ",\"net\":{\"iface\":\"end0\",\"rx_bytes\":%ld,\"tx_bytes\":%ld,\"rx_mbps\":%.1f,\"tx_mbps\":%.1f}",
+    json_append(&p, &left, ",\"net\":{\"iface\":\"end0\",\"rx_bytes\":%llu,\"tx_bytes\":%llu,\"rx_mbps\":%.1f,\"tx_mbps\":%.1f}",
                 rx_bytes, tx_bytes, rx_mbps, tx_mbps);
     json_append(&p, &left, ",\"disks\":%s", disks_js);
     json_append(&p, &left, ",\"cpu_cores\":%d,\"cpu_freqs\":[", ncores);
@@ -593,8 +650,11 @@ static void build_json(char *buf, size_t cap) {
         read_str_file(tp, typ, sizeof(typ));
         const char *base = strrchr(zones[i], '/');
         base = base ? base + 1 : zones[i];
-        json_append(&p, &left, "%s{\"name\":\"%s\",\"type\":\"%s\",\"milli\":%ld,\"c\":%.1f}",
-                    i ? "," : "", base, typ, t, t / 1000.0);
+        json_append(&p, &left, "%s{\"name\":", i ? "," : "");
+        json_append_string(&p, &left, base);
+        json_append(&p, &left, ",\"type\":");
+        json_append_string(&p, &left, typ);
+        json_append(&p, &left, ",\"milli\":%ld,\"c\":%.1f}", t, t / 1000.0);
     }
     json_append(&p, &left, "]}");
 }
@@ -619,34 +679,39 @@ static const char *HTML =
 "<h1>AX8860 Monitor</h1><div id=ts></div>"
 "<div class=grid id=g>loading...</div>"
 "<script>"
-"function el(html){return '<div class=card><div class=t>'+html+'</div>'}"
-"function card(t,v,sub,cls){return '<div class=card><div class=t>'+t+'</div>'"
+"function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;');}"
+"function card(t,v,sub,cls){return '<div class=card><div class=t>'+esc(t)+'</div>'"
 "  +'<div class=\"v '+(cls||'')+'\">'+v+'</div>'+(sub?'<div class=dim>'+sub+'</div>':'')+'</div>'}"
-"function bar(pct){return '<div class=bar><div class=fill style=\"width:'+pct+'%\"></div></div>'}"
-"function fmtG(kb){var g=kb/1024/1024;return g.toFixed(1)+' GB'}"
-"function upd(){fetch('/api/stats').then(r=>r.json()).then(d=>{"
+"function bar(pct){var w=Math.max(0,Math.min(100,Number(pct)||0));return '<div class=bar><div class=fill style=\"width:'+w+'%\"></div></div>'}"
+"function fmtG(kb){var g=(Number(kb)||0)/1024/1024;return g.toFixed(1)+' GB'}"
+"var busy=false;"
+"function upd(){if(busy)return;busy=true;fetch('/api/stats',{cache:'no-store'}).then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.json();}).then(function(d){"
 "var now=new Date(d.time*1000).toLocaleTimeString();"
 "document.getElementById('ts').textContent='updated: '+now;"
-"var used=d.mem.total_kb-d.mem.avail_kb;"
-"var mpct=Math.min(100,used/d.mem.total_kb*100);"
+"var totalKb=d.mem&&d.mem.total_kb?d.mem.total_kb:0;"
+"var used=totalKb?Math.max(0,totalKb-d.mem.avail_kb):0;"
+"var mpct=totalKb?Math.min(100,used/totalKb*100):0;"
 "var h='';"
 "h+=card('CPU Load (1/5/15)', d.load['1'].toFixed(2)+' / '+d.load['5'].toFixed(2)+' / '+d.load['15'].toFixed(2), '');"
-"var cmin=Math.min.apply(null,d.cpu_freqs),cmax=Math.max.apply(null,d.cpu_freqs);"
-"var cf=(cmin==cmax)?(cmin/1000).toFixed(2)+' GHz':(cmin/1000).toFixed(2)+'~'+(cmax/1000).toFixed(2)+' GHz';"
-"h+=card('CPU', d.cpu_cores+' cores', cf);"
-"h+=card('Memory', fmtG(used)+' / '+fmtG(d.mem.total_kb), bar(mpct)+d.mem.used_kb+' KB used');"
-"if(d.agent){h+=card('Agent', d.agent.version, d.agent.chip_type+' · '+d.agent.bsp_version);}"
-"if(d.npu){var nu=d.npu.util_avg;h+=card('NPU Utilization', nu==null?'--':nu.toFixed(1)+'%', d.npu.tdp_freq_mhz+' MHz TDP · '+d.npu.clock_mhz.join(' / ')+' MHz clocks', nu==null?'':(nu>=90?'hot':(nu>=70?'warn':'')));}"
-"if(d.llama){h+=card('llama-server', d.llama.process_count+' proc', fmtG(d.llama.rss_kb)+' RSS · ports '+d.llama.listening_ports.join(','));}"
+"var cf='--';"
+"if(d.cpu_freqs&&d.cpu_freqs.length){var cmin=Math.min.apply(null,d.cpu_freqs),cmax=Math.max.apply(null,d.cpu_freqs);"
+"cf=(cmin==cmax)?(cmin/1000).toFixed(2)+' GHz':(cmin/1000).toFixed(2)+'~'+(cmax/1000).toFixed(2)+' GHz';}"
+"h+=card('CPU', d.cpu_cores+' cores', esc(cf));"
+"h+=card('Memory', fmtG(used)+' / '+fmtG(totalKb), bar(mpct)+d.mem.used_kb+' KB used');"
+"if(d.agent){h+=card('Agent', esc(d.agent.version), esc(d.agent.chip_type)+' &middot; '+esc(d.agent.bsp_version));}"
+"if(d.npu){var nu=d.npu.util_avg;h+=card('NPU Utilization', nu==null?'--':nu.toFixed(1)+'%', d.npu.tdp_freq_mhz+' MHz TDP &middot; '+esc((d.npu.clock_mhz||[]).join(' / '))+' MHz clocks', nu==null?'':(nu>=90?'hot':(nu>=70?'warn':'')));}"
+"if(d.ddr&&d.ddr.used_bw_gbps!=null){h+=card('DDR Bandwidth', Number(d.ddr.used_bw_gbps).toFixed(2)+' GB/s', 'All DDR USED BW');}"
+"if(d.llama){h+=card('llama-server', d.llama.process_count+' proc', fmtG(d.llama.rss_kb)+' RSS &middot; ports '+esc((d.llama.listening_ports||[]).join(',')));}"
 "if(d.cmm&&d.cmm.total_kb>0){var cpct=Math.min(100,d.cmm.used_kb/d.cmm.total_kb*100);"
 "var ccls=cpct>=60?'hot':(cpct>=30?'warn':'');"
 "h+=card('CMM (NPU mem)', fmtG(d.cmm.used_kb)+' / '+fmtG(d.cmm.total_kb), bar(cpct)+cpct.toFixed(1)+'% used', ccls);}"
 "if(d.disks)d.disks.forEach(function(dk){var pct=dk.total_kb?Math.min(100,dk.used_kb/dk.total_kb*100):0;"
 "var cls=pct>=85?'hot':(pct>=70?'warn':'');"
-"h+=card('Disk '+dk.mount, fmtG(dk.used_kb)+' / '+fmtG(dk.total_kb), bar(pct)+pct.toFixed(1)+'% · free '+fmtG(dk.avail_kb), cls);});"
-"d.zones.forEach(z=>{var cls=z.c>=70?'hot':(z.c>=55?'warn':'');"
+"h+=card('Disk '+dk.mount, fmtG(dk.used_kb)+' / '+fmtG(dk.total_kb), bar(pct)+pct.toFixed(1)+'% &middot; free '+fmtG(dk.avail_kb), cls);});"
+"(d.zones||[]).forEach(function(z){var cls=z.c>=70?'hot':(z.c>=55?'warn':'');"
 "h+=card(z.type, z.c.toFixed(1)+' &deg;C', bar(Math.min(100,z.c))+(z.c>=55?'HIGH':'OK'), cls)});"
-"document.getElementById('g').innerHTML=h;});}"
+"document.getElementById('g').innerHTML=h;"
+"}).catch(function(e){document.getElementById('ts').textContent='error: '+String(e&&e.message||e);}).finally(function(){busy=false;});}"
 "upd();setInterval(upd,1000);"
 "</script></body></html>";
 
@@ -659,8 +724,9 @@ static void send_response(int fd, const char *status, const char *ctype,
         "HTTP/1.1 %s\r\nContent-Type: %s\r\n"
         "Content-Length: %zu\r\nCache-Control: no-store\r\n"
         "Connection: close\r\n\r\n", status, ctype, len);
-    if (write(fd, hdr, n) < 0) return;
-    if (write(fd, body, len) < 0) return;
+    if (n <= 0 || (size_t)n >= sizeof(hdr)) return;
+    if (send_all(fd, hdr, (size_t)n) < 0) return;
+    if (len > 0) (void)send_all(fd, body, len);
 }
 
 static void handle(int fd) {
@@ -708,7 +774,10 @@ int main(int argc, char **argv) {
     int port = PORT_DEFAULT;
     int positional_port = 0;
     const char *env = getenv("TEMPMON_PORT");
-    if (env && atoi(env) > 0) port = atoi(env);
+    if (env) {
+        int v = atoi(env);
+        if (v >= 1 && v <= 65535) port = v;
+    }
     env = getenv("TEMPMON_BIND");
     if (env && env[0]) snprintf(bind_address, sizeof(bind_address), "%s", env);
     env = getenv("TEMPMON_TOKEN");
@@ -739,12 +808,13 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--report-interval") == 0 && i + 1 < argc) {
             int value = atoi(argv[++i]);
             if (value >= 3 && value <= 3600) report_interval = value;
-        } else if (!positional_port && atoi(argv[i]) > 0) {
+        } else if (!positional_port && atoi(argv[i]) >= 1 && atoi(argv[i]) <= 65535) {
             port = atoi(argv[i]);
             positional_port = 1;
         }
     }
     listen_port = port;
+    signal(SIGPIPE, SIG_IGN);
 
     ensure_ddr_monitor();
     scan_zones();
@@ -754,6 +824,10 @@ int main(int argc, char **argv) {
     }
 
     int srv = socket(AF_INET, SOCK_STREAM, 0);
+    if (srv < 0) {
+        perror("socket");
+        return 1;
+    }
     int one = 1;
     setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     struct sockaddr_in sa;
@@ -799,6 +873,7 @@ int main(int argc, char **argv) {
             if (c >= 0) {
                 struct timeval tv = {2, 0};
                 setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
                 handle(c);
                 close(c);
             }

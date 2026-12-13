@@ -22,6 +22,8 @@ PAYLOAD = {
             "data": {
                 "mem": {"total_kb": 16 * 1024 * 1024, "avail_kb": 10 * 1024 * 1024},
                 "cmm": {"used_kb": 14 * 1024},
+                "npu": {"util_avg": 62.5},
+                "ddr": {"used_bw_gbps": 4.25},
                 "net": {"rx_mbps": 4.5, "tx_mbps": 2.5},
                 "zones": [{"c": 45.2}, {"c": 48.7}],
                 "llama": {"rss_kb": 1536},
@@ -45,6 +47,8 @@ class BenchSampleTests(unittest.TestCase):
         self.assertEqual(sample["os_used_mb"], 6 * 1024)
         self.assertEqual(sample["os_available_mb"], 10 * 1024)
         self.assertEqual(sample["npu_temp_max_c"], 48.7)
+        self.assertEqual(sample["npu_util_avg"], 62.5)
+        self.assertEqual(sample["ddr_bw_gbps"], 4.25)
         self.assertEqual(sample["inference_processing"], 1)
         self.assertEqual(sample["llama_rss_mb"], 1.5)
 
@@ -79,6 +83,26 @@ class BenchSampleTests(unittest.TestCase):
         self.assertGreaterEqual(report["benchmark"]["sample_count"], 1)
         self.assertEqual(report["benchmark"]["cmm_used_mb"]["value"], 14.0)
         self.assertEqual(report["benchmark"]["llama_rss_mb"]["value"], 1.5)
+        self.assertEqual(report["benchmark"]["npu_util_avg"]["value"], 62.5)
+        self.assertEqual(report["benchmark"]["ddr_bw_gbps"]["value"], 4.25)
+
+    def test_zero_warmup_still_collects_baseline_sample(self):
+        report = bench.run_benchmark(
+            [sys.executable, "-c", "pass"],
+            api_url="memory://api",
+            selector="board-a",
+            interval=0.03,
+            warmup=0.0,
+            settle=0.0,
+            label="zero-warmup",
+            fetch=lambda url: PAYLOAD,
+        )
+        self.assertEqual(report["exit_code"], 0)
+        self.assertGreaterEqual(report["baseline"]["sample_count"], 1)
+
+    def test_extract_sample_preserves_zero_timestamp(self):
+        sample = bench.extract_sample(None, at=0)
+        self.assertEqual(sample["at"], 0)
 
     def test_writes_json_csv_and_markdown(self):
         report = bench.run_benchmark(

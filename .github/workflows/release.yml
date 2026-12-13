@@ -18,6 +18,18 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v4
 
+      - name: Verify release version and run tests
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          version="$(cat VERSION)"
+          if [[ "$tag" != "v${version}" ]]; then
+            echo "::error::Tag ${tag} does not match VERSION ${version}"
+            exit 1
+          fi
+          grep -F "#define AGENT_VERSION \"${version}\"" tempmon.c
+          python3 -m unittest discover -v
+
       - name: Cache Arm GNU Toolchain
         uses: actions/cache@v4
         with:

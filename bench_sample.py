@@ -29,10 +29,17 @@ from pathlib import Path
 DEFAULT_API = "http://127.0.0.1:8888/api/all"
 
 
+MAX_JSON_BYTES = 4 * 1024 * 1024
+MAX_SAMPLER_ERRORS = 1000
+
+
 def fetch_json(url, timeout=2.0):
     request = urllib.request.Request(url, headers={"Accept": "application/json"})
     with urllib.request.urlopen(request, timeout=timeout) as response:
-        return json.loads(response.read().decode("utf-8"))
+        raw = response.read(MAX_JSON_BYTES + 1)
+        if len(raw) > MAX_JSON_BYTES:
+            raise ValueError("response too large")
+        return json.loads(raw.decode("utf-8"))
 
 
 def select_board(payload, selector):
@@ -54,10 +61,12 @@ def finite(value):
 
 def extract_sample(board, at=None):
     if not isinstance(board, dict):
-        return {"at": at or time.time(), "board_online": False}
+        return {"at": at if at is not None else time.time(), "board_online": False}
     data = board.get("data") if isinstance(board.get("data"), dict) else {}
     memory = data.get("mem") if isinstance(data.get("mem"), dict) else {}
     cmm = data.get("cmm") if isinstance(data.get("cmm"), dict) else {}
+    ddr = data.get("ddr") if isinstance(data.get("ddr"), dict) else {}
+    npu = data.get("npu") if isinstance(data.get("npu"), dict) else {}
     net = data.get("net") if isinstance(data.get("net"), dict) else {}
     inference = board.get("inference") if isinstance(board.get("inference"), dict) else {}
     llama = data.get("llama") if isinstance(data.get("llama"), dict) else {}
@@ -71,14 +80,18 @@ def extract_sample(board, at=None):
 
     total_kb = finite(memory.get("total_kb"))
     available_kb = finite(memory.get("avail_kb"))
+    cmm_used_kb = finite(cmm.get("used_kb"))
+    llama_rss_kb = finite(llama.get("rss_kb"))
     return {
         "at": at if at is not None else time.time(),
         "board_online": bool(board.get("ok")),
-        "cmm_used_mb": finite(cmm.get("used_kb")) / 1024 if finite(cmm.get("used_kb")) is not None else None,
+        "cmm_used_mb": cmm_used_kb / 1024 if cmm_used_kb is not None else None,
         "os_used_mb": (total_kb - available_kb) / 1024
                       if total_kb is not None and available_kb is not None else None,
         "os_available_mb": available_kb / 1024 if available_kb is not None else None,
         "npu_temp_max_c": max(temperatures) if temperatures else None,
+        "npu_util_avg": finite(npu.get("util_avg")),
+        "ddr_bw_gbps": finite(ddr.get("used_bw_gbps")),
         "rx_mbps": finite(net.get("rx_mbps")),
         "tx_mbps": finite(net.get("tx_mbps")),
         "inference_online": int(inference.get("online_count") or 0),
@@ -88,7 +101,7 @@ def extract_sample(board, at=None):
                 server.get("state") == "generating" or server.get("slot_state") == "processing"
             )
         ),
-        "llama_rss_mb": finite(llama.get("rss_kb")) / 1024 if finite(llama.get("rss_kb")) is not None else None,
+        "llama_rss_mb": llama_rss_kb / 1024 if llama_rss_kb is not None else None,
     }
 
 
@@ -131,6 +144,8 @@ def summarize_samples(samples):
         "os_used_mb": _metric(samples, "os_used_mb", "max", include_delta=True),
         "os_available_mb": _metric(samples, "os_available_mb", "min", include_delta=True),
         "npu_temp_max_c": _metric(samples, "npu_temp_max_c", "max", include_delta=True),
+        "npu_util_avg": _metric(samples, "npu_util_avg", "max", include_delta=True),
+        "ddr_bw_gbps": _metric(samples, "ddr_bw_gbps", "max", include_delta=True),
         "rx_mbps": _metric(samples, "rx_mbps", "max"),
         "tx_mbps": _metric(samples, "tx_mbps", "max"),
         "inference_online_max": max(
@@ -184,7 +199,8 @@ class Sampler:
                     self.samples.append(sample)
             except Exception as exc:
                 with self._lock:
-                    self.errors.append(str(exc))
+                    if len(self.errors) < MAX_SAMPLER_ERRORS:
+                        self.errors.append(str(exc))
             elapsed = time.monotonic() - started
             self._stop.wait(max(0.01, self.interval - elapsed))
 
@@ -197,44 +213,65 @@ def run_benchmark(command, *, api_url, selector, interval=1.0, warmup=3.0,
                   settle=2.0, timeout=None, label="", cwd=None, fetch=fetch_json):
     sampler = Sampler(api_url, selector, interval=interval, fetch=fetch)
     sampler.start()
-    deadline = time.monotonic() + max(0.0, warmup)
-    while time.monotonic() < deadline:
-        samples, _ = sampler.snapshot()
-        if samples and warmup <= 0:
-            break
-        time.sleep(min(0.1, max(0.01, deadline - time.monotonic())))
-
-    baseline_samples, _ = sampler.snapshot()
-    if not baseline_samples:
-        sampler.stop()
-        raise RuntimeError(f"no samples received for board {selector!r}")
-    sampler.clear()
-
-    started_at = time.time()
-    process = subprocess.Popen(
-        command,
-        start_new_session=True,
-        cwd=cwd,
-    )
+    process = None
     try:
-        if timeout is None:
-            returncode = process.wait()
+        wait_s = max(0.0, float(warmup))
+        if wait_s <= 0:
+            deadline = time.monotonic() + max(float(interval) * 3.0, 2.0)
         else:
-            returncode = process.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            process.kill()
-        returncode = process.wait()
-        timed_out = True
-    else:
-        timed_out = False
-    ended_at = time.time()
+            deadline = time.monotonic() + wait_s
+        while time.monotonic() < deadline:
+            samples, _ = sampler.snapshot()
+            if samples and wait_s <= 0:
+                break
+            time.sleep(min(0.1, max(0.01, deadline - time.monotonic())))
 
-    if settle > 0:
-        time.sleep(settle)
-    sampler.stop()
+        baseline_samples, _ = sampler.snapshot()
+        if not baseline_samples:
+            raise RuntimeError(f"no samples received for board {selector!r}")
+        sampler.clear()
+
+        started_at = time.time()
+        process = subprocess.Popen(
+            command,
+            start_new_session=True,
+            cwd=cwd,
+        )
+        try:
+            if timeout is None:
+                returncode = process.wait()
+            else:
+                returncode = process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                process.kill()
+            returncode = process.wait()
+            timed_out = True
+        except BaseException:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                process.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    process.kill()
+                process.wait()
+            raise
+        else:
+            timed_out = False
+        ended_at = time.time()
+
+        if settle > 0:
+            time.sleep(settle)
+    finally:
+        sampler.stop()
+
     run_samples, errors = sampler.snapshot()
     if not run_samples:
         # A very short command can finish between sampler intervals. Preserve at least
@@ -274,6 +311,8 @@ def _flat_report(report):
     os_available, os_available_base = metric("", "os_available_mb")
     os_used, os_used_base = metric("", "os_used_mb")
     temp, temp_base = metric("", "npu_temp_max_c")
+    npu_util, npu_util_base = metric("", "npu_util_avg")
+    ddr_bw, ddr_bw_base = metric("", "ddr_bw_gbps")
     rx, _ = metric("", "rx_mbps")
     tx, _ = metric("", "tx_mbps")
     llama_rss, llama_rss_base = metric("", "llama_rss_mb")
@@ -295,6 +334,10 @@ def _flat_report(report):
         "os_used_peak_mb": os_used,
         "npu_temp_baseline_c": temp_base,
         "npu_temp_peak_c": temp,
+        "npu_util_baseline_pct": npu_util_base,
+        "npu_util_peak_pct": npu_util,
+        "ddr_bw_baseline_gbps": ddr_bw_base,
+        "ddr_bw_peak_gbps": ddr_bw,
         "rx_peak_mbps": rx,
         "tx_peak_mbps": tx,
         "inference_online_max": benchmark.get("inference_online_max"),
@@ -335,6 +378,8 @@ def write_markdown(report, path):
         f"| OS available minimum | {row['os_available_baseline_mb']} MB | {row['os_available_min_mb']} MB |",
         f"| OS used peak | {row['os_used_baseline_mb']} MB | {row['os_used_peak_mb']} MB |",
         f"| NPU max temperature | {row['npu_temp_baseline_c']} °C | {row['npu_temp_peak_c']} °C |",
+        f"| NPU utilization peak | {row['npu_util_baseline_pct']} % | {row['npu_util_peak_pct']} % |",
+        f"| DDR bandwidth peak | {row['ddr_bw_baseline_gbps']} GB/s | {row['ddr_bw_peak_gbps']} GB/s |",
         f"| llama-server RSS peak | {row['llama_rss_baseline_mb']} MB | {row['llama_rss_peak_mb']} MB |",
         f"| RX peak | — | {row['rx_peak_mbps']} Mbps |",
         f"| TX peak | — | {row['tx_peak_mbps']} Mbps |",
@@ -407,7 +452,10 @@ def main(argv=None):
         ),
         file=sys.stderr,
     )
-    return 0 if args.no_propagate_exit else int(report["exit_code"] or 0)
+    if args.no_propagate_exit:
+        return 0
+    rc = int(report["exit_code"] or 0)
+    return 128 + abs(rc) if rc < 0 else rc
 
 
 if __name__ == "__main__":
